@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Vinxa Backend Live Meet Tester</title>
+  <style>
+    body { font-family: system-ui, monospace; max-width: 820px; margin: 24px auto; padding: 0 16px; background: #111; color: #eee; }
+    button, select { padding: 8px 14px; font-size: 14px; margin-right: 8px; cursor: pointer; }
+    #status { margin: 12px 0; padding: 10px; background: #222; border-radius: 6px; }
+    #transcript { background: #181818; padding: 14px; min-height: 180px; border-radius: 6px; line-height: 1.6; }
+    .interim { color: #888; font-style: italic; }
+    .tag { color: #4ade80; font-weight: bold; }
+    #result { background: #181818; padding: 14px 18px; border-radius: 6px; line-height: 1.6; }
+    #result h4 { margin: 16px 0 4px; color: #4ade80; }
+    #result a { color: #60a5fa; }
+    pre { background: #181818; padding: 12px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h2>Vinxa Backend — Real Google Meet Tester</h2>
+
+  <div>
+    <select id="mode">
+      <option value="tab_and_mic" selected>Tab + Mic (Google Meet)</option>
+      <option value="mic">Mic Only</option>
+      <option value="tab">Tab Only</option>
+    </select>
+    <select id="language">
+      <option value="multi" selected>Auto (multi-language)</option>
+      <option value="en">English</option>
+      <option value="hi">Hindi + English</option>
+      <option value="es">Spanish + English</option>
+      <option value="fr">French + English</option>
+      <option value="de">German + English</option>
+    </select>
+    <select id="people">
+      <option value="">People: auto</option>
+      <option value="2">2 people</option>
+      <option value="3">3 people</option>
+      <option value="4">4 people</option>
+    </select>
+    <select id="target">
+      <option value="en">My language: English</option>
+      <option value="hi">My language: Hindi</option>
+      <option value="mr">My language: Marathi</option>
+      <option value="es">My language: Spanish</option>
+      <option value="fr">My language: French</option>
+      <option value="de">My language: German</option>
+    </select>
+    <button id="startBtn">Start Recording</button>
+    <button id="stopBtn" disabled>Stop Recording</button>
+  </div>
+
+  <div id="status">Idle</div>
+
+  <h3>Speaker Names (fill before Stop)</h3>
+  <div id="names"></div>
+
+  <h3>Live Transcript</h3>
+  <div id="transcript"></div>
+
+  <h3>Final Notes &amp; DB Verification</h3>
+  <div id="result">Stop recording to see notes.</div>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const transcriptEl = document.getElementById("transcript");
+    const resultEl = document.getElementById("result");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const modeEl = document.getElementById("mode");
+
+    // Inline AudioWorklet: batches 4000 Float32 samples (250ms @ 16kHz) -> Int16 PCM
+    const WORKLET_CODE = `
+      class PCMProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.buf = new Int16Array(4000);
+          this.offset = 0;
+        }
+        process(inputs) {
+          const ch = inputs[0] && inputs[0][0];
+          if (!ch) return true;
+          for (let i = 0; i < ch.length; i++) {
+            const s = Math.max(-1, Math.min(1, ch[i]));
+            this.buf[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+            if (this.offset >= this.buf.length) {
+              this.port.postMessage(this.buf.buffer, [this.buf.buffer]);
+              this.buf = new Int16Array(4000);
+              this.offset = 0;
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor("pcm-processor", PCMProcessor);
+    `;
+
+    let ws = null;
+    let audioCtx = null;
+    let streams = [];
+    let streaming = false;
+    let stopping = false;
+    let startedAtMs = 0;
+    let chunksSent = 0;
+    let finalLines = [];
+    let interimLine = null;
+
+    function setStatus(msg) { statusEl.textContent = msg; }
+
+    // default "My language" from browser setting
+    const targetEl = document.getElementById("target");
+    const browserLang = navigator.language.slice(0, 2);
+    if ([...targetEl.options].some((o) => o.value === browserLang)) targetEl.value = browserLang;
+
+    function downloadNotes(m) {
+      const n = m.notes;
+      const list = (items) => (items.length ? items.map((i) => `- ${i}`).join("\n") : "None");
+      const text = [
+        m.title, `Duration: ${m.durationSec}s`, "",
+        "SUMMARY", n.summary, "",
+        "DECISIONS", list(n.decisions.map((d) => d.statement)), "",
+        "ACTION ITEMS", list(n.actionItems.map((a) => `${a.task} (${a.owner}${a.deadline ? `, due ${a.deadline}` : ""})`)), "",
+        "TRANSCRIPT", ...m.transcript.map((l) => `[${l.timestampLabel}] ${l.speakerLabel}: ${l.text}`),
+      ].join("\r\n");
+      const url = URL.createObjectURL(new Blob(["\ufeff" + text], { type: "text/plain;charset=utf-8" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `meeting-notes-${m.shareSlug}.txt`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    const namesEl = document.getElementById("names");
+    let speakerNames = {};
+    const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    const nameOf = (label) => (speakerNames[label] || "").trim() || label;
+
+    function addNameInput(label) {
+      if (label in speakerNames) return;
+      speakerNames[label] = "";
+      const input = document.createElement("input");
+      input.placeholder = label;
+      input.style.cssText = "padding:6px;margin:0 8px 8px 0";
+      input.oninput = () => { speakerNames[label] = input.value; renderTranscript(); };
+      namesEl.appendChild(input);
+    }
+
+    function renderNotes(m, status) {
+      const n = m.notes;
+      const at = (ms) => ms == null ? "" : ` <small>[${String(Math.floor(ms / 60000)).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}]</small>`;
+      const list = (items) => items.length ? `<ul>${items.map((i) => `<li>${i}</li>`).join("")}</ul>` : "<p>None</p>";
+      resultEl.innerHTML = `
+        <h3>${esc(m.title)}</h3>
+        <small>Duration ${m.durationSec}s · saved check: ${status}</small>
+        <h4>Summary</h4><p>${esc(n.summary)}</p>
+        <h4>Decisions</h4>${list(n.decisions.map((d) => esc(d.statement) + at(d.sourceTimestampMs)))}
+        <h4>Action Items</h4>${list(n.actionItems.map((a) =>
+          `${esc(a.task)} — <b>${esc(a.owner)}</b>${a.deadline ? `, due ${esc(a.deadline)}` : ""}${at(a.sourceTimestampMs)}`))}
+        <h4>Transcript</h4>${m.transcript.map((l) => `<div><span class="tag">[${l.timestampLabel}] ${esc(l.speakerLabel)}:</span> ${esc(l.text)}${l.originalText ? ` <small style="color:#888">(${esc(l.originalText)})</small>` : ""}</div>`).join("") || "<p>No speech</p>"}`;
+      const button = document.createElement("button");
+      button.textContent = "Download Notes";
+      button.onclick = () => downloadNotes(m);
+      resultEl.querySelector("h4").before(document.createElement("br"), button);
+    }
+
+    function renderTranscript() {
+      const rows = finalLines.map(
+        (l) => `<div><span class="tag">[${l.timestampLabel}] ${esc(nameOf(l.speakerLabel))}:</span> ${esc(l.text)}</div>`
+      );
+      if (interimLine) {
+        rows.push(`<div class="interim">[${interimLine.timestampLabel}] ${esc(nameOf(interimLine.speakerLabel))}: ${esc(interimLine.text)}</div>`);
+      }
+      transcriptEl.innerHTML = rows.join("");
+    }
+
+    function cleanupAudio() {
+      streaming = false;
+      streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
+      streams = [];
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+    }
+
+    async function startRecording() {
+      stopping = false;
+      chunksSent = 0;
+      finalLines = [];
+      interimLine = null;
+      speakerNames = {};
+      namesEl.innerHTML = "";
+      renderTranscript();
+      resultEl.textContent = "Recording...";
+
+      const sourceMode = modeEl.value;
+      let tabStream = null;
+      let micStream = null;
+
+      try {
+        if (sourceMode === "tab" || sourceMode === "tab_and_mic") {
+          tabStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+          const audioTracks = tabStream.getAudioTracks();
+          if (audioTracks.length === 0) {
+            tabStream.getTracks().forEach((t) => t.stop());
+            alert("You forgot to check 'Share tab audio'. Try again.");
+            return;
+          }
+          audioTracks[0].onended = () => stopRecording();
+          streams.push(tabStream);
+        }
+
+        if (sourceMode === "mic" || sourceMode === "tab_and_mic") {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+          streams.push(micStream);
+        }
+
+        audioCtx = new AudioContext({ sampleRate: 16000 });
+        await audioCtx.resume();
+
+        const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
+        await audioCtx.audioWorklet.addModule(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+
+        const worklet = new AudioWorkletNode(audioCtx, "pcm-processor");
+        if (tabStream) audioCtx.createMediaStreamSource(tabStream).connect(worklet);
+        if (micStream) audioCtx.createMediaStreamSource(micStream).connect(worklet);
+
+        // Zero-gain sink keeps Chrome's audio graph pulling frames with ZERO speaker echo
+        const mute = audioCtx.createGain();
+        mute.gain.value = 0;
+        worklet.connect(mute);
+        mute.connect(audioCtx.destination);
+
+        const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(`${wsProto}//${location.host}/ws/stream`);
+
+        worklet.port.onmessage = (e) => {
+          if (streaming && ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(e.data);
+            chunksSent++;
+            setStatus(`Recording (${sourceMode}) — PCM chunks sent: ${chunksSent}`);
+          }
+        };
+
+        ws.onopen = () => {
+          setStatus("WS connected -> sending session.start...");
+          ws.send(JSON.stringify({
+            event: "session.start",
+            payload: { title: "Real Meet Backend Test", sourceMode, language: document.getElementById("language").value, targetLanguage: targetEl.value, maxSpeakers: Number(document.getElementById("people").value) || undefined },
+          }));
+        };
+
+        ws.onmessage = async (evt) => {
+          const msg = JSON.parse(evt.data);
+
+          if (msg.event === "session.started") {
+            startedAtMs = Date.now();
+            streaming = true;
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            setStatus(`Streaming live (slug: ${msg.payload.shareSlug})...`);
+          } else if (msg.event === "transcript.update") {
+            const { type, line } = msg.payload;
+            if (type === "interim") {
+              interimLine = line;
+            } else {
+              finalLines.push(line);
+              addNameInput(line.speakerLabel);
+              interimLine = null;
+            }
+            renderTranscript();
+          } else if (msg.event === "session.processing") {
+            setStatus(`Processing: ${msg.payload.message}`);
+          } else if (msg.event === "session.completed") {
+            setStatus(`Completed! Share slug: ${msg.payload.shareSlug}`);
+            const dbRes = await fetch(`/api/notes/${msg.payload.shareSlug}`);
+            const dbJson = await dbRes.json();
+            if (dbRes.ok) renderNotes(dbJson.meeting, dbRes.status);
+            else resultEl.textContent = `Could not load notes (${dbRes.status})`;
+            ws.close();
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+          } else if (msg.event === "session.error") {
+            setStatus(`ERROR [${msg.payload.code}]: ${msg.payload.message}`);
+            resultEl.textContent = msg.payload.message;
+            if (!msg.payload.recoverable) {
+              stopRecording();
+            } else if (!streaming && !stopping) {
+              cleanupAudio();
+              ws.close();
+            }
+          }
+        };
+
+        ws.onerror = () => setStatus("WebSocket error — check backend terminal.");
+      } catch (err) {
+        cleanupAudio();
+        setStatus(`Capture error: ${err.message}`);
+      }
+    }
+
+    function stopRecording() {
+      if (stopping) return;
+      stopping = true;
+      cleanupAudio();
+      stopBtn.disabled = true;
+      setStatus("Stopping -> waiting for LLM notes...");
+
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        const durationSec = Math.max(1, Math.round((Date.now() - startedAtMs) / 1000));
+        ws.send(JSON.stringify({ event: "session.stop", payload: { durationSec, speakerNames } }));
+      }
+    }
+
+    startBtn.onclick = startRecording;
+    stopBtn.onclick = stopRecording;
+  </script>
+</body>
+</html>
